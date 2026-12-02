@@ -3,6 +3,7 @@ import 'package:google_fonts/google_fonts.dart';
 import 'package:stt/screens/add_session.dart';
 import 'package:stt/screens/children.dart';
 import 'package:stt/screens/home_stats.dart';
+import 'package:stt/screens/sessions.dart';
 import 'package:stt/screens/settings.dart';
 import 'package:flutter/services.dart';
 import 'package:stt/theme/color_scheme.dart';
@@ -22,6 +23,9 @@ Future<void> main() async {
   await Supabase.initialize(
     url: 'https://hcgmmdlbvocaviigphtd.supabase.co',
     anonKey: 'sb_publishable_2NF2Adn6zyLAlf-T8BLQlQ_oeF3bocq',
+    authOptions: const FlutterAuthClientOptions(
+      autoRefreshToken: true,
+    ),
   );
 
   runApp(const MyApp());
@@ -189,7 +193,7 @@ class _MainPageState extends State<MainPage> {
   int selectedIndex = 0;
   final List<Widget> screens = [
     const HomeStats(),
-    const AddSessionScreen(),
+    const SessionsScreen(),
     const ChildrenListScreen(),
     const SettingsScreen(),
   ];
