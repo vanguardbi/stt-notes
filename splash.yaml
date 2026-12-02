@@ -1,9 +1,9 @@
 flutter_native_splash:
   color: "#FFFFFF"
-  image: assets/logo/sttlogo.png
+  image: assets/logo/logostt.png
 
   android_12:
     color: "#FFFFFF"
-    image: assets/logo/sttlogo.png
+    image: assets/logo/logostt.png
 
   web: false

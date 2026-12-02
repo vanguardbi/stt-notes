@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:stt/screens/session_details.dart';
 import 'package:stt/widget/custom_appbar.dart';
@@ -13,73 +14,87 @@ class SessionsScreen extends StatefulWidget {
 class _SessionsScreenState extends State<SessionsScreen> {
   final supabase = Supabase.instance.client;
   final TextEditingController _searchController = TextEditingController();
-  Map<String, String> _childrenMap = {};
-  bool _isChildrenLoading = true;
-  String _searchQuery = '';
 
-  late Stream<List<Map<String, dynamic>>> _sessionsStream;
+  List<Map<String, dynamic>> _sessions = [];
+  bool _isLoading = true;
+  String _searchQuery = '';
+  Timer? _debounce;
 
   @override
   void initState() {
     super.initState();
-    _fetchChildren();
-    _initSessionsStream();
-    _searchController.addListener(_onSearchChanged);
+    _fetchSessions();
   }
 
   @override
   void dispose() {
-    _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
+    _debounce?.cancel();
     super.dispose();
   }
 
-  void _onSearchChanged() {
-    setState(() {
-      _searchQuery = _searchController.text.toLowerCase();
-    });
-  }
+  /// 🔍 Fetch Sessions with Joined Client Data
+  /// This bypasses the 1,000 record stream limit and joins the client name automatically
+  Future<void> _fetchSessions([String query = '']) async {
+    if (!mounted) return;
+    setState(() => _isLoading = true);
 
-  Future<void> _fetchChildren() async {
     try {
-      final response = await supabase.from('clients').select().order('First Name');
-      final Map<String, String> childrenMap = {};
-      for (final row in response) {
-        final String firstName = row['First Name'] ?? '';
-        final String lastName = row['Last Name'] ?? '';
-        childrenMap[row['ID']] = '$firstName $lastName'.trim();
+      // We perform a JOIN. This gets session data AND the related client's name in 1 request.
+      var request = supabase.from('sessions').select('''
+        *,
+        clients!inner (
+          parent_name,
+          "First Name",
+          "Last Name"
+        )
+      ''');
+
+      // Server-side filtering: search client names directly in the DB
+      if (query.isNotEmpty) {
+        request = request.or(
+          'parent_name.ilike.%$query%,"First Name".ilike.%$query%,"Last Name".ilike.%$query%',
+          referencedTable: 'clients',
+        );
       }
+
+      final data = await request
+          .order('created_at', ascending: false)
+          .limit(200); // Fetch top 200 matches
+
       if (mounted) {
         setState(() {
-          _childrenMap = childrenMap;
-          _isChildrenLoading = false;
+          _sessions = List<Map<String, dynamic>>.from(data);
+          _isLoading = false;
         });
       }
     } catch (e) {
-      debugPrint('Error fetching children: $e');
+      debugPrint('Error fetching sessions: $e');
+
+      // Handle Session Expiry (JWT)
+      if (e.toString().contains("InvalidJWTToken") || e.toString().contains("expired")) {
+        await supabase.auth.refreshSession();
+        _fetchSessions(query); // Retry once after refresh
+      } else {
+        if (mounted) setState(() => _isLoading = false);
+      }
     }
   }
 
-  void _initSessionsStream() {
-    _sessionsStream = supabase
-        .from('sessions')
-        .stream(primaryKey: ['id'])
-        .order('created_at', ascending: false);
+  void _onSearchChanged(String value) {
+    if (_debounce?.isActive ?? false) _debounce!.cancel();
+    _debounce = Timer(const Duration(milliseconds: 500), () {
+      _fetchSessions(value);
+    });
   }
 
   Color _getStatusColor(String status) {
-
     switch (status) {
-      case 'error':
-        return Colors.red;
-      case 'loading':
-        return Colors.orange;
-      case 'completed':
-        return Colors.green;
-      case 'pending':
-        return Colors.blue;
-      default:
-        return Colors.grey;
+      case 'error': return Colors.red;
+      case 'loading': return Colors.orange;
+      case 'completed': return Colors.green;
+      case 'pending': return Colors.blue;
+      default: return Colors.grey;
     }
   }
 
@@ -91,10 +106,9 @@ class _SessionsScreenState extends State<SessionsScreen> {
         title: 'Sessions',
         showBack: true,
       ),
-      body: _isChildrenLoading
-          ? const Center(child: CircularProgressIndicator())
-          : Column(
+      body: Column(
         children: [
+          // 🔎 Search Bar
           Padding(
             padding: const EdgeInsets.all(16.0),
             child: Container(
@@ -104,86 +118,71 @@ class _SessionsScreenState extends State<SessionsScreen> {
               ),
               child: TextField(
                 controller: _searchController,
+                onChanged: _onSearchChanged,
                 style: const TextStyle(fontSize: 14),
                 cursorColor: Colors.black,
                 decoration: InputDecoration(
                   hintText: 'Search by client name...',
                   hintStyle: TextStyle(color: Colors.grey[400], fontSize: 14),
                   prefixIcon: Icon(Icons.search, color: Colors.grey[400], size: 20),
-                  suffixIcon: _searchQuery.isNotEmpty
+                  suffixIcon: _searchController.text.isNotEmpty
                       ? IconButton(
                     icon: Icon(Icons.clear, color: Colors.grey[400], size: 20),
-                    onPressed: () => _searchController.clear(),
+                    onPressed: () {
+                      _searchController.clear();
+                      _fetchSessions();
+                    },
                   )
                       : null,
-                  border: OutlineInputBorder(borderRadius: BorderRadius.circular(8), borderSide: BorderSide.none),
+                  border: InputBorder.none,
                   contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
                 ),
               ),
             ),
           ),
 
+          // 📋 Sessions List
           Expanded(
-            child: StreamBuilder<List<Map<String, dynamic>>>(
-              stream: _sessionsStream,
-              builder: (context, snapshot) {
-                // 1. Check for errors
-                if (snapshot.hasError) {
-                  return Center(child: Text('Error: ${snapshot.error}'));
-                }
+            child: _isLoading
+                ? const Center(child: CircularProgressIndicator(color: Color(0xFF00C4B3)))
+                : RefreshIndicator(
+              onRefresh: () => _fetchSessions(_searchController.text),
+              child: _sessions.isEmpty
+                  ? _buildEmptyState()
+                  : ListView.builder(
+                padding: const EdgeInsets.symmetric(horizontal: 16),
+                itemCount: _sessions.length,
+                itemBuilder: (context, index) {
+                  final sessionData = _sessions[index];
 
-                // 2. Check for loading state
-                if (!snapshot.hasData) {
-                  return const Center(child: CircularProgressIndicator());
-                }
+                  // Extract joined client data
+                  final client = sessionData['clients'];
+                  final String firstName = client?['First Name'] ?? '';
+                  final String lastName = client?['Last Name'] ?? '';
+                  final String childFullName = client?['child_name'] ?? '';
 
-                // 3. Filter the stream data locally based on search query
-                final allSessions = snapshot.data!;
-                final filteredSessions = allSessions.where((session) {
-                  final childId = session['child_id'] ?? '';
-                  final childName = _childrenMap[childId] ?? 'Unknown';
-                  return childName.toLowerCase().contains(_searchQuery);
-                }).toList();
+                  final childName = ('$firstName $lastName'.trim().isNotEmpty)
+                      ? '$firstName $lastName'.trim()
+                      : (childFullName.isNotEmpty ? childFullName : 'Unknown Client');
 
-                // 4. Handle Empty State
-                if (filteredSessions.isEmpty) {
-                  return _buildEmptyState();
-                }
+                  // Logic for Status
+                  final bool isError = sessionData['generating_report_error'] ?? false;
+                  final bool isLoadingReport = sessionData['generating_report'] ?? false;
+                  final String? audioUrl = sessionData['audio_url'];
+                  final List? tracks = sessionData['tracks'];
 
-                // 5. Build the List
-                return ListView.builder(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  itemCount: filteredSessions.length,
-                  itemBuilder: (context, index) {
-                    final sessionData = filteredSessions[index];
-                    final String childId = sessionData['child_id'] ?? '';
-                    final bool isError = sessionData['generating_report_error'] ?? false;
-                    final bool isLoadingReport = sessionData['generating_report'] ?? false;
-                    final String? audioUrl = sessionData['audio_url'];
-                    final List? tracks = sessionData['tracks'];
+                  String status = 'initial';
+                  if (isLoadingReport) status = 'loading';
+                  else if (audioUrl != null && audioUrl.isNotEmpty) status = 'completed';
+                  else if (tracks != null && tracks.isNotEmpty) status = 'pending';
+                  else if (isError) status = 'error';
 
-                    String status = 'initial';
+                  final DateTime createdAt = DateTime.parse(sessionData['created_at']);
+                  final dateStr = '${createdAt.day}/${createdAt.month}/${createdAt.year}';
 
-                    if (isError) {
-                      status = 'error';
-                    } else if (isLoadingReport) {
-                      status = 'loading';
-                    } else if (audioUrl != null && audioUrl.isNotEmpty) {
-                      status = 'completed';
-                    } else if (tracks != null && tracks.isNotEmpty) {
-                      status = 'pending';
-                    } else {
-                      status = 'initial';
-                    }
-
-                    final childName = _childrenMap[childId] ?? 'Unknown';
-                    final DateTime createdAt = DateTime.parse(sessionData['created_at']);
-                    final dateStr = '${createdAt.day}/${createdAt.month}/${createdAt.year}';
-
-                    return _buildSessionCard(sessionData, childName, dateStr, status);
-                  },
-                );
-              },
+                  return _buildSessionCard(sessionData, childName, dateStr, status);
+                },
+              ),
             ),
           ),
         ],
@@ -203,10 +202,10 @@ class _SessionsScreenState extends State<SessionsScreen> {
           contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
           leading: Stack(
             children: [
-              CircleAvatar(
+              const CircleAvatar(
                 radius: 20,
-                backgroundColor: const Color(0xFF00C4B3),
-                child: const Icon(Icons.mic, color: Colors.black87, size: 20),
+                backgroundColor: Color(0xFF00C4B3),
+                child: Icon(Icons.mic, color: Colors.black87, size: 20),
               ),
               Positioned(
                 right: 0,
@@ -245,16 +244,27 @@ class _SessionsScreenState extends State<SessionsScreen> {
   }
 
   Widget _buildEmptyState() {
-    return Center(
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(_searchQuery.isEmpty ? Icons.mic_none : Icons.search_off, size: 64, color: Colors.grey[400]),
-          const SizedBox(height: 16),
-          Text(_searchQuery.isEmpty ? 'No sessions yet' : 'No sessions found',
-              style: TextStyle(fontSize: 16, color: Colors.grey[600])),
-        ],
-      ),
+    return ListView( // Wrap in ListView so RefreshIndicator still works
+      children: [
+        SizedBox(height: MediaQuery.of(context).size.height * 0.2),
+        Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                _searchController.text.isEmpty ? Icons.mic_none : Icons.search_off,
+                size: 64,
+                color: Colors.grey[400],
+              ),
+              const SizedBox(height: 16),
+              Text(
+                _searchController.text.isEmpty ? 'No sessions yet' : 'No sessions found',
+                style: TextStyle(fontSize: 16, color: Colors.grey[600]),
+              ),
+            ],
+          ),
+        ),
+      ],
     );
   }
 }

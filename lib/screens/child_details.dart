@@ -260,21 +260,22 @@ class _ChildDetailsScreenState extends State<ChildDetailsScreen> {
                       borderRadius: BorderRadius.circular(8),
                     ),
                     child: ListTile(
+                      contentPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                       leading: CircleAvatar(
-                        backgroundColor:
-                        const Color(0xFF00C4B3),
+                        radius: 20,
+                        backgroundColor: const Color(0xFF00C4B3),
                         child: Text(
-                          _trackInitial(trackName),
-                          style: const TextStyle(color: Colors.black),
+                          _trackInitial(widget.childName),
+                          style: const TextStyle(color: Colors.black87, fontSize: 16, fontWeight: FontWeight.w500),
                         ),
                       ),
-                      title: Text(trackName),
-                      trailing: Text(
-                        '${createdAt.day}/${createdAt.month}/${createdAt.year}',
-                        style: TextStyle(
-                            fontSize: 12,
-                            color: Colors.grey[600]),
-                      ),
+                      title: Text('${createdAt.day}/${createdAt.month}/${createdAt.year}'),
+                      // trailing: Text(
+                      //   '${createdAt.day}/${createdAt.month}/${createdAt.year}',
+                      //   style: TextStyle(
+                      //       fontSize: 12,
+                      //       color: Colors.grey[600]),
+                      // ),
                       onTap: () {
                         Navigator.push(
                           context,

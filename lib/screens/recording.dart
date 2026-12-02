@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:firebase_storage/firebase_storage.dart';
 import 'package:flutter/material.dart';
-import 'package:sound_stream/sound_stream.dart';
 import 'package:stt/screens/sessions.dart';
 import 'package:stt/utils/utils.dart';
 import 'package:stt/widget/custom_appbar.dart';
@@ -23,7 +22,6 @@ import 'package:stop_watch_timer/stop_watch_timer.dart';
 import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:http/http.dart' as http;
-import 'package:web_socket_channel/io.dart';
 
 class RecordingSessionScreen extends StatefulWidget {
   final String childId;
@@ -44,20 +42,15 @@ class RecordingSessionScreen extends StatefulWidget {
 }
 
 class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
-  final RecorderStream _pcmRecorder = RecorderStream();
   final FlutterSoundRecorder _fileRecorder = FlutterSoundRecorder();
   final FlutterSoundPlayer _audioPlayer = FlutterSoundPlayer();
   final StopWatchTimer _stopWatchTimer = StopWatchTimer();
 
   StreamSubscription? _audioSubscription;
-
-  IOWebSocketChannel? _deepgramChannel;
-
   final _supabase = Supabase.instance.client;
 
   final int _sampleRate = 16000;
   final String _fileExtension = 'm4a';
-  final String _deepgramApiKey = String.fromEnvironment('DEEPGRAM_API_KEY');
 
   final TextEditingController _outcomesController = TextEditingController();
   final TextEditingController _plansController = TextEditingController();
@@ -77,6 +70,7 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
   bool _isGeneratingTranscript = false;
   bool _isSavingSession = false;
   bool _isCurrentlyRecording = false;
+  static const int _maxRecordingMillis = 4500000;
 
   @override
   void initState() {
@@ -86,10 +80,8 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
 
   Future<void> _initializeRecorder() async {
     await Permission.microphone.request();
-    await _pcmRecorder.initialize();
     await _fileRecorder.openRecorder();
     await _audioPlayer.openPlayer();
-    print('Recorder initialized');
   }
 
   @override
@@ -101,8 +93,6 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
   Future<void> _cleanupResources() async {
     try {
       _audioSubscription?.cancel();
-      _deepgramChannel?.sink.close();
-      _pcmRecorder.stop();
       _fileRecorder.closeRecorder();
       _audioPlayer.closePlayer();
       _stopWatchTimer.dispose();
@@ -158,24 +148,18 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
         bitRate: 32000,
       );
 
-      // 2. Connect to Deepgram
-      final deepgramUrl = Uri.parse('wss://api.deepgram.com/v1/listen?model=nova-2&encoding=linear16&sample_rate=$_sampleRate&language=en&smart_format=true');
-      _deepgramChannel = IOWebSocketChannel.connect(
-        deepgramUrl,
-        headers: {'Authorization': 'Token $_deepgramApiKey'},
-      );
-
-      // 3. Listen for Transcripts
-      _deepgramChannel!.stream.listen((message) {
-        _handleDeepgramResponse(message);
-      }, onError: (e) => print('Deepgram error: $e'));
-
-      // 4. Start Mic Stream & Split Data
-      _audioSubscription = _pcmRecorder.audioStream.listen((data) {
-        // A. Send to Deepgram
-        _deepgramChannel?.sink.add(data);
+      _stopWatchTimer.rawTime.listen((value) {
+        // Check if we reached 1h 15m
+        if (value >= _maxRecordingMillis && _isCurrentlyRecording) {
+          stopRecording();
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Maximum recording limit (1h 15m) reached.'),
+              backgroundColor: Colors.orange,
+            ),
+          );
+        }
       });
-      await _pcmRecorder.start();
 
       // UI Updates
       await Future.delayed(const Duration(milliseconds: 500));
@@ -197,29 +181,8 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
     }
   }
 
-  void _handleDeepgramResponse(dynamic message) {
-    try {
-      Map<String, dynamic> json = jsonDecode(message);
-      var alternatives = json['channel']['alternatives'] as List;
-      bool isFinal = json['is_final'] ?? false;
-
-      if (alternatives.isNotEmpty) {
-        String transcript = alternatives[0]['transcript'] ?? '';
-        if (transcript.isNotEmpty && isFinal) {
-          setState(() {
-            _transcriptText = (_transcriptText ?? "") + " " + transcript;
-          });
-          print("Live Transcript: $_transcriptText");
-        }
-      }
-    } catch (e) {
-      // Ignore keep-alive or malformed json
-    }
-  }
-
   void pauseRecording() async {
     try {
-      await _pcmRecorder.stop();
       await _fileRecorder.pauseRecorder();
       _stopWatchTimer.onStopTimer();
       await WakelockPlus.disable();
@@ -231,7 +194,6 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
 
   void resumeRecording() async {
     try {
-      await _pcmRecorder.start();
       await _fileRecorder.resumeRecorder();
       _stopWatchTimer.onStartTimer();
       await WakelockPlus.enable();
@@ -244,18 +206,14 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
   void stopRecording() async {
     try {
       await _audioSubscription?.cancel();
-      await _pcmRecorder.stop();
-      _audioSubscription = null;
-
-      _deepgramChannel?.sink.add(jsonEncode({'type': 'CloseStream'}));
-      await _deepgramChannel?.sink.close();
       await _fileRecorder.stopRecorder();
-      _deepgramChannel = null;
+      _audioSubscription = null;
 
       bool? canVibrate = await Vibration.hasVibrator();
       if (canVibrate == true) Vibration.vibrate(duration: 100);
 
       _recordingDuration = _stopWatchTimer.rawTime.value;
+      _stopWatchTimer.onStopTimer();
       await WakelockPlus.disable();
 
       setState(() {
@@ -326,8 +284,6 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
   }
 
   Future<void> generateTranscript() async {
-    // print('_transcriptText $_transcriptText');
-
     setState(() {
       _currentStage = RecordingStage.generatingTranscript;
       _isGeneratingTranscript = true;
@@ -340,7 +296,7 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
         'generating_report': true,
       }).eq('id', widget.sessionId);
 
-      const functionUrl = String.fromEnvironment('FUNCTION_URL');
+      const functionUrl = 'https://us-central1-stt-notes-474506.cloudfunctions.net/generateTranscript';
 
       if (functionUrl.isEmpty) {
         print('Error: FUNCTION_URL not configured');
@@ -370,7 +326,7 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
           'Authorization': 'Bearer $accessToken',
         },
         body: jsonEncode({
-          'transcript': _transcriptText,
+          'audioUrl': _downloadURL,
           'childId': widget.childId,
           'sessionId': widget.sessionId,
           'name': widget.childName,
@@ -379,7 +335,7 @@ class _RecordingSessionScreenState extends State<RecordingSessionScreen> {
           'sessionNotes': _notesController.text.trim()
         }),
       ).then((response) {
-        print('Background processing finished: ${response.statusCode}');
+        print('Background processing finished: ${response}');
       }).catchError((e) {
         print('Background processing failed: $e');
       });
